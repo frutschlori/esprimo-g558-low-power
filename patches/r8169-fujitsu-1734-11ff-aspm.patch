@@ -1,0 +1,10 @@
+diff --git a/r8169_main.c b/r8169_main.c
+--- a/r8169_main.c
++++ b/r8169_main.c
+@@ -5656,0 +5657,6 @@ static bool rtl_aspm_is_safe(struct rtl8169_private *tp)
++	/* Fujitsu Esprimo G558 / D3654-C1: opt in only this tested board NIC. */
++	if (tp->mac_version == RTL_GIGA_MAC_VER_40 &&
++	    tp->pci_dev->subsystem_vendor == 0x1734 &&
++	    tp->pci_dev->subsystem_device == 0x11ff)
++		return true;
++

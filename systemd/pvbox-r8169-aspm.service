@@ -1,0 +1,15 @@
+[Unit]
+Description=PVBox coordinated Realtek ASPM power saving
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/sys/bus/pci/devices/0000:02:00.0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pvbox-r8169-aspm start
+ExecStop=/usr/local/sbin/pvbox-r8169-aspm disable
+RemainAfterExit=yes
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

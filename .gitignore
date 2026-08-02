@@ -1,0 +1,12 @@
+build/
+*.ko
+*.o
+*.cmd
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+modules.order
+Module.symvers
+*.tmp
+.DS_Store

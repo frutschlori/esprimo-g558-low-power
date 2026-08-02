@@ -1,0 +1,115 @@
+#!/bin/bash
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+EXPECTED_KERNEL=7.0.14-8-pve
+EXPECTED_SRCVERSION=0DD78819EEED31096AACE04
+ROOT_PORT=00:1d.0
+NIC_PCI=02:00.0
+NIC_SYSFS=/sys/bus/pci/devices/0000:02:00.0
+STATE_DIR=/var/lib/pvbox-r8169-aspm
+DISABLED="$STATE_DIR/disabled"
+NIC_IF=""
+if test -d "$NIC_SYSFS/net"; then
+	NIC_PATH=$(find "$NIC_SYSFS/net" -mindepth 1 -maxdepth 1 -print -quit)
+	test -z "$NIC_PATH" || NIC_IF=$(basename "$NIC_PATH")
+fi
+
+log() { echo "pvbox-r8169-aspm: $*"; }
+aer_total() {
+	awk '$1 == "TOTAL_ERR_COR" { total += $2 } END { print total + 0 }' \
+		/sys/bus/pci/devices/0000:00:1d.0/aer_dev_correctable \
+		/sys/bus/pci/devices/0000:02:00.0/aer_dev_correctable
+}
+disable() {
+	setpci -s "$ROOT_PORT" CAP_EXP+10.w=0000:0002 || true
+	setpci -s "$NIC_PCI" CAP_EXP+10.w=0000:0002 || true
+	log "disabled L1; left Ethernet autonegotiation unchanged"
+}
+
+case "${1:-start}" in
+	disable) disable; exit 0 ;;
+	arm) rm -f "$DISABLED"; log "automatic start re-armed"; exit 0 ;;
+	start) ;;
+	*) echo "usage: $0 {start|disable|arm}" >&2; exit 2 ;;
+esac
+
+mkdir -p "$STATE_DIR"
+if test -e "$DISABLED"; then
+	log "not enabling: rollback sentinel exists at $DISABLED"
+	exit 0
+fi
+if test "$(uname -r)" != "$EXPECTED_KERNEL"; then
+	log "not enabling on untested kernel $(uname -r)"
+	exit 0
+fi
+test "$(cat "$NIC_SYSFS/vendor")" = 0x10ec || exit 0
+test "$(cat "$NIC_SYSFS/device")" = 0x8168 || exit 0
+test "$(cat "$NIC_SYSFS/subsystem_vendor")" = 0x1734 || exit 0
+test "$(cat "$NIC_SYSFS/subsystem_device")" = 0x11ff || exit 0
+test -n "$NIC_IF" || exit 0
+GATEWAY=$(ip -4 route show default | awk 'NR == 1 { print $3 }')
+
+LOADED_SRCVERSION=$(cat /sys/module/r8169/srcversion 2>/dev/null || true)
+if test "$LOADED_SRCVERSION" != "$EXPECTED_SRCVERSION"; then
+	log "not enabling: patched r8169 is not loaded (srcversion=$LOADED_SRCVERSION)"
+	exit 0
+fi
+
+# A freshly loaded r8169 defaults to autonegotiation. Do not retrain an already
+# healthy link; only restore autonegotiation if an earlier manual setting left
+# it disabled.
+if ! ethtool "$NIC_IF" | grep -q 'Auto-negotiation: on'; then
+	log "Ethernet autonegotiation was disabled; enabling it"
+	ethtool -s "$NIC_IF" autoneg on || exit 1
+fi
+
+LINK_UP=false
+for _ in $(seq 1 40); do
+	if ethtool "$NIC_IF" | grep -q 'Link detected: yes'; then
+		LINK_UP=true
+		break
+	fi
+	sleep 0.5
+done
+if test "$LINK_UP" != true; then
+	log "rollback: autonegotiated link did not become ready within 20 seconds"
+	disable
+	touch "$DISABLED"
+	exit 1
+fi
+LINK_SPEED=$(ethtool "$NIC_IF" | awk -F': ' '/Speed:/ { print $2 }')
+PRE_ENABLE_AER=$(aer_total)
+
+# L1 works reliably on the tested system only with endpoint Clock PM disabled.
+setpci -s "$NIC_PCI" CAP_EXP+10.w=0000:0100
+setpci -s "$NIC_PCI" CAP_EXP+10.w=0002:0002
+setpci -s "$ROOT_PORT" CAP_EXP+10.w=0002:0002
+sleep 5
+BASE_AER=$(aer_total)
+log "enabled coordinated L1 with autonegotiated $LINK_SPEED link (root=$(setpci -s "$ROOT_PORT" CAP_EXP+10.w), nic=$(setpci -s "$NIC_PCI" CAP_EXP+10.w), AER before/after settle=$PRE_ENABLE_AER/$BASE_AER)"
+
+PING_FAILURES=0
+for _ in $(seq 1 120); do
+	NOW_AER=$(aer_total)
+	if test "$NOW_AER" -ne "$BASE_AER"; then
+		log "rollback: AER changed from $BASE_AER to $NOW_AER"
+		disable
+		touch "$DISABLED"
+		exit 1
+	fi
+	if test -z "$GATEWAY" || ping -n -q -c 1 -W 1 "$GATEWAY" >/dev/null 2>&1; then
+		PING_FAILURES=0
+	else
+		PING_FAILURES=$((PING_FAILURES + 1))
+		if test "$PING_FAILURES" -ge 3; then
+			log "rollback: gateway unreachable three times"
+			disable
+			touch "$DISABLED"
+			exit 1
+		fi
+	fi
+	sleep 1
+done
+
+log "two-minute boot validation passed; leaving L1 active"
